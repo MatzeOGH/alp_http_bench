@@ -1,0 +1,90 @@
+<!doctype html>
+<!-- Package-size benchmark: how fast N range requests of size S load over this host (HTTP/1.1, h2, h3).
+     Needs data.bin next to it, random bytes so nothing compresses:
+       python -c "import os;open('bench/data.bin','wb').write(os.urandom(32<<20))"
+     Local: python serve.py --web bench  (h2)   or   python serve.py --web bench --http1
+     GitHub Pages: push index.html + data.bin, turn on Pages. -->
+<meta charset="utf-8">
+<title>package size bench</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 1.5em; max-width: 70em }
+  input { width: 22em } label { display: block; margin: .3em 0 }
+  table { border-collapse: collapse; margin-top: 1em } td, th { padding: .2em .7em; text-align: right; border-bottom: 1px solid #ccc }
+  th { background: #eee } .bad { color: #c00 }
+</style>
+<h1>Package size bench</h1>
+<label>Sizes (KiB) <input id="sizes" value="4,8,16,32,64,128,256,512,1024"></label>
+<label>Concurrency <input id="conc" value="6,32,200"></label>
+<label>MiB per cell <input id="budget" value="8"></label>
+<p>
+  Presets:
+  <button onclick="sizes.value='16,32,64,128,256,512'">geo clusters</button>
+  <button onclick="sizes.value='2,4,8,16,32,64,128,256'">texture tiles</button>
+  &nbsp; <button id="go">Run</button> <button id="copy">Copy JSON</button>
+  <span id="stat"></span>
+</p>
+<table id="out"><tr>
+  <th>KiB</th><th>conc</th><th>reqs</th><th>proto</th><th>first ms</th><th>p50 ms</th><th>p95 ms</th><th>total ms</th><th>MB/s</th><th>pkg/s</th>
+</tr></table>
+<script>
+const URL_ = 'data.bin';
+const results = [];
+const nums = el => el.value.split(',').map(Number).filter(x => x > 0);
+const pct = (a, p) => a[Math.min(a.length - 1, Math.floor(a.length * p))];
+
+async function fileSize() {
+  const r = await fetch(URL_, { method: 'HEAD', cache: 'no-store' });
+  if (!r.ok) throw new Error('data.bin missing: see the comment at the top of this page');
+  return +r.headers.get('content-length');
+}
+
+// one cell: `count` ranges of `bytes` at random aligned offsets, at most `conc` in flight
+async function cell(size, bytes, conc, count) {
+  const run = Math.random().toString(36).slice(2);   // fresh URL per cell: no cache, no connection reuse tricks
+  const lat = [], t0 = performance.now();
+  let next = 0, first = 0, wrong = 0;
+  async function worker() {
+    while (next < count) {
+      next++;
+      const off = Math.floor(Math.random() * Math.floor(size / bytes)) * bytes;
+      const s = performance.now();
+      const r = await fetch(`${URL_}?r=${run}`, { cache: 'no-store', headers: { Range: `bytes=${off}-${off + bytes - 1}` } });
+      const n = (await r.arrayBuffer()).byteLength;
+      const e = performance.now();
+      if (r.status !== 206 || n !== bytes) wrong++;   // host ignored Range: numbers are not about package size
+      if (!first) first = e - t0;
+      lat.push(e - s);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(conc, count) }, worker));
+  const total = performance.now() - t0;
+  const proto = performance.getEntriesByType('resource').filter(x => x.name.includes(run)).map(x => x.nextHopProtocol).find(Boolean) || '?';
+  performance.clearResourceTimings();
+  lat.sort((a, b) => a - b);
+  return { kib: bytes / 1024, conc, reqs: count, proto, wrong, first, p50: pct(lat, .5), p95: pct(lat, .95), total,
+           mbps: count * bytes / 1e6 / (total / 1e3), pkgps: count / (total / 1e3) };
+}
+
+go.onclick = async () => {
+  go.disabled = true;
+  try {
+    const size = await fileSize();
+    const budget = +budget_.value * 1048576;
+    for (const kib of nums(sizes)) for (const c of nums(conc)) {
+      const bytes = kib * 1024;
+      if (bytes > size) continue;
+      stat.textContent = `running ${kib} KiB × ${c}…`;
+      const r = await cell(size, bytes, c, Math.max(c, Math.round(budget / bytes)));
+      results.push(r);
+      const f = x => x.toFixed(x < 10 ? 1 : 0);
+      out.insertRow().innerHTML = `<td>${r.kib}</td><td>${r.conc}</td><td>${r.reqs}</td>` +
+        `<td class="${r.wrong ? 'bad' : ''}">${r.proto}${r.wrong ? ` (${r.wrong} not 206)` : ''}</td>` +
+        [r.first, r.p50, r.p95, r.total, r.mbps, r.pkgps].map(x => `<td>${f(x)}</td>`).join('');
+    }
+    stat.textContent = 'done';
+  } catch (e) { stat.textContent = e.message; }
+  go.disabled = false;
+};
+const budget_ = document.getElementById('budget');
+copy.onclick = () => navigator.clipboard.writeText(JSON.stringify({ host: location.host, ua: navigator.userAgent, when: new Date().toISOString(), results }, null, 1));
+</script>
