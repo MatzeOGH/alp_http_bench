@@ -40,28 +40,28 @@ async function fileSize() {
 
 // one cell: `count` ranges of `bytes` at random aligned offsets, at most `conc` in flight
 async function cell(size, bytes, conc, count) {
-  const run = Math.random().toString(36).slice(2);   // fresh URL per cell: no cache, no connection reuse tricks
+  performance.clearResourceTimings();
   const lat = [], t0 = performance.now();
-  let next = 0, first = 0, wrong = 0;
+  let next = 0, first = 0, wrong = 0; const bad = {};
   async function worker() {
     while (next < count) {
       next++;
       const off = Math.floor(Math.random() * Math.floor(size / bytes)) * bytes;
       const s = performance.now();
-      const r = await fetch(`${URL_}?r=${run}`, { cache: 'no-store', headers: { Range: `bytes=${off}-${off + bytes - 1}` } });
+      const r = await fetch(URL_, { cache: 'no-store', headers: { Range: `bytes=${off}-${off + bytes - 1}` } });
       const n = (await r.arrayBuffer()).byteLength;
       const e = performance.now();
-      if (r.status !== 206 || n !== bytes) wrong++;   // host ignored Range: numbers are not about package size
+      if (r.status !== 206 || n !== bytes) { wrong++; bad[r.status] = (bad[r.status] || 0) + 1; }   // ignored Range or rate-limited (429): not about package size
       if (!first) first = e - t0;
       lat.push(e - s);
     }
   }
   await Promise.all(Array.from({ length: Math.min(conc, count) }, worker));
   const total = performance.now() - t0;
-  const proto = performance.getEntriesByType('resource').filter(x => x.name.includes(run)).map(x => x.nextHopProtocol).find(Boolean) || '?';
+  const proto = performance.getEntriesByType('resource').filter(x => x.name.includes(URL_)).map(x => x.nextHopProtocol).find(Boolean) || '?';
   performance.clearResourceTimings();
   lat.sort((a, b) => a - b);
-  return { kib: bytes / 1024, conc, reqs: count, proto, wrong, first, p50: pct(lat, .5), p95: pct(lat, .95), total,
+  return { kib: bytes / 1024, conc, reqs: count, proto, wrong, bad, first, p50: pct(lat, .5), p95: pct(lat, .95), total,
            mbps: count * bytes / 1e6 / (total / 1e3), pkgps: count / (total / 1e3) };
 }
 
@@ -78,7 +78,7 @@ go.onclick = async () => {
       results.push(r);
       const f = x => x.toFixed(x < 10 ? 1 : 0);
       out.insertRow().innerHTML = `<td>${r.kib}</td><td>${r.conc}</td><td>${r.reqs}</td>` +
-        `<td class="${r.wrong ? 'bad' : ''}">${r.proto}${r.wrong ? ` (${r.wrong} not 206)` : ''}</td>` +
+        `<td class="${r.wrong ? 'bad' : ''}">${r.proto}${r.wrong ? ` (${Object.entries(r.bad).map(([k, v]) => `${v}× ${k}`).join(', ')})` : ''}</td>` +
         [r.first, r.p50, r.p95, r.total, r.mbps, r.pkgps].map(x => `<td>${f(x)}</td>`).join('');
     }
     stat.textContent = 'done';
